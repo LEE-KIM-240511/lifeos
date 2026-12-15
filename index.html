@@ -1421,7 +1421,7 @@ body {
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging-compat.js"></script>
-<script src="lifeos-sync.js"></script>
+<script src="lifeos-sync.js?v=26"></script>
 </head>
 <body>
 <div class="app">
@@ -1695,6 +1695,7 @@ body {
 
       <div class="actions">
         <button class="btn danger small" id="btnDisconnectSync" style="margin-right:auto;display:none;">🔌 연결 해제</button>
+        <button class="btn small" onclick="closeAiModal('familySyncModal'); LifeOSSync.openPanel();">📦 보관함 · 백업</button>
         <button class="btn small" onclick="closeAiModal('familySyncModal')">취소</button>
         <button class="btn primary small" id="btnConnectSync" style="background:#14B8A6;border-color:#14B8A6;">☁️ 연결</button>
       </div>
@@ -2311,16 +2312,15 @@ function importAllData(jsonStr) {
     `📥 데이터 복원 확인\n\n` +
     `백업 시각: ${exportedAt}\n` +
     `복원할 모듈: ${moduleList}\n\n` +
-    `⚠️ 현재 이 브라우저의 같은 모듈 데이터는 덮어씌워집니다. 진행할까요?`
+    `지금 기록은 그대로 두고, 없는 기록만 채워 넣어요. 진행할까요?`
   );
 
   if (!ok) return;
 
-  willImport.forEach(key => {
-    localStorage.setItem(key, data[key]);
-  });
+  let added = 0;
+  willImport.forEach(key => { added += LifeOSSync.mergeBackup(key, data[key]); });
 
-  alert(`✅ ${willImport.length}개 모듈 복원 완료!\n페이지를 새로고침합니다.`);
+  alert(`✅ 복원 완료! 없던 기록 ${added}건을 채웠어요.\n페이지를 새로고침합니다.`);
   location.reload();
 }
 
@@ -2458,26 +2458,11 @@ document.getElementById('btnConnectSync').addEventListener('click', async () => 
     return showToast('❌ 연결 실패: ' + (initResult.error || initResult.reason));
   }
 
-  // 첫 설정이면 동기화 방향 묻기
+  // 첫 설정이면 이 기기와 클라우드를 합친다 (어느 쪽도 덮어쓰지 않음)
   if (isFirstSetup) {
-    const choice = confirm(
-      '☁️ 연결 성공!\n\n' +
-      '데이터 동기화 방법을 선택해주세요:\n\n' +
-      '✅ 확인: 이 기기 데이터를 클라우드에 업로드\n' +
-      '   (이 기기에 데이터가 있고, 처음 설정하는 경우)\n\n' +
-      '❌ 취소: 클라우드 데이터를 이 기기로 다운로드\n' +
-      '   (가족이 먼저 설정했고, 새로 합류하는 경우)'
-    );
-
-    if (choice) {
-      const r = await LifeOSSync.uploadAllLocalData();
-      showToast(`☁️ 업로드 완료: ${r.uploaded.length}개 모듈`);
-    } else {
-      const r = await LifeOSSync.downloadAllToLocal();
-      showToast(`📥 다운로드 완료: ${r.downloaded.length}개 모듈`);
-      setTimeout(() => location.reload(), 1500);
-      return;
-    }
+    showToast('☁️ 이 기기와 클라우드 내용을 합치는 중...');
+    const r = await LifeOSSync.mergeAll();
+    showToast(r.success ? '☁️ 합치기 완료' : `⚠️ ${r.failed.length}개 메뉴는 아직 못 합쳤어요. 자동으로 다시 시도합니다`);
   }
 
   // 실시간 구독 시작
@@ -2502,125 +2487,44 @@ document.getElementById('familySyncModal').addEventListener('click', (e) => {
   if (e.target === e.currentTarget) closeAiModal('familySyncModal');
 });
 
-// 실시간 구독: 다른 기기에서 변경되면 이 기기에도 반영
+// ☁️ 모든 메뉴를 클라우드와 "합치기"로 맞춘다. 폰에만 있는 기록을 클라우드 내용으로 덮어쓰지 않음 (lifeos-sync.js)
+let syncAttached = false;
 function startRealtimeSync() {
-  if (!window.LifeOSSync || !LifeOSSync.isConfigured()) return;
-
-  const moduleMap = {
-    'gagebu-full-v1': 'gagebu',
-    'lifeos-travel-v1': 'travel',
-    'lifeos-kids-v1': 'kids',
-    'lifeos-home-v1': 'home',
-    'lifeos-health-v1': 'health',
-    'lifeos-maintenance-v1': 'maintenance',
-    'lifeos-calendar-v1': 'calendar',
-    'lifeos-api-keys': 'api-keys',
+  if (syncAttached || !window.LifeOSSync || !LifeOSSync.attach || !LifeOSSync.isConfigured()) return;
+  syncAttached = true;
+  const openedAt = Date.now();
+  const refreshCalendar = () => {
+    if (typeof renderCalendar === 'function') renderCalendar();
+    if (typeof renderEventsList === 'function') renderEventsList();
+    if (typeof renderNotifBanner === 'function') renderNotifBanner();
   };
-
-  const myDevice = LifeOSSync.getDeviceLabel();
-
-  Object.entries(moduleMap).forEach(([storageKey, moduleKey]) => {
-    LifeOSSync.onChange(moduleKey, (cloudData, meta) => {
-      if (cloudData == null) return;
-      // 자기 자신이 방금 쓴 거면 무시
-      if (meta.updatedBy === myDevice) return;
-
-      // 로컬에 저장
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(cloudData));
-      } catch(e) { return; }
-
-      // UI 갱신 (메인 페이지 모듈 카드 stats)
-      if (storageKey === 'gagebu-full-v1') loadGagebuStats();
-      else if (storageKey === 'lifeos-travel-v1') loadTravelStats();
-      else if (storageKey === 'lifeos-kids-v1') loadKidsStats();
-      else if (storageKey === 'lifeos-home-v1') loadHomeStats();
-      else if (storageKey === 'lifeos-health-v1') loadHealthStats();
-      else if (storageKey === 'lifeos-maintenance-v1') loadMaintenanceStats();
-      else if (storageKey === 'lifeos-api-keys') {
-        // API 키 갱신 시 메모리에도 반영
-        try { apiKeys = JSON.parse(localStorage.getItem(API_KEYS_STORAGE) || '{}'); } catch(e) {}
-      }
-
-      // 일정 달력 갱신
-      if (storageKey === 'lifeos-kids-v1' || storageKey === 'lifeos-calendar-v1' ||
-          storageKey === 'lifeos-travel-v1' || storageKey === 'lifeos-maintenance-v1') {
-        if (typeof renderCalendar === 'function') renderCalendar();
-        if (typeof renderEventsList === 'function') renderEventsList();
-        if (typeof renderNotifBanner === 'function') renderNotifBanner();
-      }
-
-      const moduleNames = {
-        gagebu: '가계부', travel: '여행', kids: '자녀',
-        home: '가전', health: '건강', maintenance: '집안 관리', calendar: '일정',
-        'api-keys': 'API 키',
-      };
-      showToast(`🔄 ${moduleNames[moduleKey]} 업데이트됨 (${meta.updatedBy})`);
+  const modules = {
+    'gagebu':      ['가계부', () => loadGagebuStats()],
+    'travel':      ['여행', () => { loadTravelStats(); refreshCalendar(); }],
+    'kids':        ['자녀', () => { loadKidsStats(); refreshCalendar(); }],
+    'home':        ['가전', () => loadHomeStats()],
+    'health':      ['건강', () => loadHealthStats()],
+    'maintenance': ['집안 관리', () => { loadMaintenanceStats(); refreshCalendar(); }],
+    'calendar':    ['일정', refreshCalendar],
+    'api-keys':    ['API 키', () => { try { apiKeys = JSON.parse(localStorage.getItem('lifeos-api-keys') || '{}'); } catch(e) {} }],
+  };
+  Object.entries(modules).forEach(([moduleKey, [label, update]]) => {
+    LifeOSSync.attach(moduleKey, (meta) => {
+      update();
+      if (Date.now() - openedAt > 8000 && meta.updatedBy && meta.updatedBy !== LifeOSSync.getDeviceLabel()) showToast(`🔄 ${label} 업데이트됨 (${meta.updatedBy})`);
     });
   });
 }
 
-// 일정 저장 시 클라우드에도 자동 업로드
+// 일정 저장 시 바뀐 것만 클라우드에 업로드
 const _origSaveManualEvents = saveManualEvents;
 saveManualEvents = function(events) {
   _origSaveManualEvents(events);
-  if (window.LifeOSSync && LifeOSSync.isConfigured()) {
-    LifeOSSync.save('calendar', { events }).catch(e => console.warn('calendar sync 실패:', e));
-  }
+  if (window.LifeOSSync && LifeOSSync.commit) LifeOSSync.commit('calendar');
 };
 
-// 페이지 로드 시 자동 초기화
-(async () => {
-  if (!window.LifeOSSync) return;
-  updateSyncStatusBadge();
-
-  if (LifeOSSync.isConfigured()) {
-    const r = await LifeOSSync.init();
-    if (r.success) {
-      console.log('[Sync] 자동 연결 완료');
-      startRealtimeSync();
-
-      // 페이지 로드 시 클라우드 최신 데이터 가져오기 (한 번)
-      try {
-        const moduleMap = {
-          'gagebu': 'gagebu-full-v1',
-          'travel': 'lifeos-travel-v1',
-          'kids': 'lifeos-kids-v1',
-          'home': 'lifeos-home-v1',
-          'health': 'lifeos-health-v1',
-          'maintenance': 'lifeos-maintenance-v1',
-          'calendar': 'lifeos-calendar-v1',
-          'api-keys': 'lifeos-api-keys',
-        };
-        let updated = 0;
-        for (const [moduleKey, storageKey] of Object.entries(moduleMap)) {
-          const cloud = await LifeOSSync.load(moduleKey);
-          if (!cloud || cloud.data == null) continue;
-          const localRaw = localStorage.getItem(storageKey);
-          const cloudStr = JSON.stringify(cloud.data);
-          if (localRaw !== cloudStr) {
-            localStorage.setItem(storageKey, cloudStr);
-            updated++;
-            // API 키는 메모리에도 즉시 반영
-            if (storageKey === 'lifeos-api-keys') {
-              try { apiKeys = JSON.parse(cloudStr); } catch(e) {}
-            }
-          }
-        }
-        if (updated > 0) {
-          // stats 카드 새로고침
-          loadGagebuStats(); loadTravelStats(); loadKidsStats();
-          loadHomeStats(); loadHealthStats(); loadMaintenanceStats();
-          if (typeof renderCalendar === 'function') renderCalendar();
-        }
-      } catch(e) {
-        console.warn('초기 동기화 실패:', e);
-      }
-    } else {
-      console.warn('[Sync] 자동 연결 실패:', r.reason);
-    }
-  }
-})();
+// 페이지가 다 준비된 뒤 동기화 시작
+window.addEventListener('DOMContentLoaded', () => { updateSyncStatusBadge(); startRealtimeSync(); });
 
 // ============================
 // ☀️ 날씨 (Open-Meteo API, 무료)
@@ -5121,9 +5025,7 @@ function loadApiKeys() {
 function saveApiKeysToStorage(keys) {
   localStorage.setItem(API_KEYS_STORAGE, JSON.stringify(keys));
   // 가족 동기화: 클라우드에도 저장 (가족 모두가 같은 키 공유)
-  if (window.LifeOSSync && LifeOSSync.isConfigured()) {
-    LifeOSSync.save('api-keys', keys).catch(e => console.warn('API 키 sync 실패:', e));
-  }
+  if (window.LifeOSSync && LifeOSSync.commit) LifeOSSync.commit('api-keys');
 }
 let apiKeys = loadApiKeys();
 

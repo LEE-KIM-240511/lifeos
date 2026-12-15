@@ -728,7 +728,7 @@ body {
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
-<script src="lifeos-sync.js"></script>
+<script src="lifeos-sync.js?v=26"></script>
 </head>
 <body>
 
@@ -1066,9 +1066,7 @@ function saveBooks(books) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify({ books }));
   
   // 가족 동기화
-  if (window.LifeOSSync && LifeOSSync.isConfigured && LifeOSSync.isConfigured()) {
-    LifeOSSync.save('library', { books }).catch(e => console.warn('동기화 실패:', e));
-  }
+  if (window.LifeOSSync && LifeOSSync.commit) LifeOSSync.commit('library');
 }
 
 function loadMembers() {
@@ -1080,9 +1078,7 @@ function loadMembers() {
 }
 function saveMembers(members) {
   localStorage.setItem(MEMBERS_KEY, JSON.stringify(members));
-  if (window.LifeOSSync && LifeOSSync.isConfigured && LifeOSSync.isConfigured()) {
-    LifeOSSync.save('library-members', members).catch(e => console.warn('동기화 실패:', e));
-  }
+  if (window.LifeOSSync && LifeOSSync.commit) LifeOSSync.commit('library-members');
 }
 
 function loadChallenge() {
@@ -1094,9 +1090,7 @@ function loadChallenge() {
 }
 function saveChallenge(c) {
   localStorage.setItem(CHALLENGE_KEY, JSON.stringify(c));
-  if (window.LifeOSSync && LifeOSSync.isConfigured && LifeOSSync.isConfigured()) {
-    LifeOSSync.save('library-challenge', c).catch(e => console.warn('동기화 실패:', e));
-  }
+  if (window.LifeOSSync && LifeOSSync.commit) LifeOSSync.commit('library-challenge');
 }
 
 function loadQuotes() {
@@ -1108,99 +1102,18 @@ function loadQuotes() {
 }
 function saveQuotes(quotes) {
   localStorage.setItem(QUOTES_KEY, JSON.stringify(quotes));
-  if (window.LifeOSSync && LifeOSSync.isConfigured && LifeOSSync.isConfigured()) {
-    LifeOSSync.save('library-quotes', quotes).catch(e => console.warn('동기화 실패:', e));
-  }
+  if (window.LifeOSSync && LifeOSSync.commit) LifeOSSync.commit('library-quotes');
 }
 
 // ============================
 // 가족 동기화 초기화
 // ============================
-async function setupSync() {
-  if (!window.LifeOSSync || !LifeOSSync.isConfigured || !LifeOSSync.isConfigured()) {
-    console.log('[Library] 동기화 미설정 - 로컬만 사용');
-    return;
-  }
-  try {
-    const r = await LifeOSSync.init();
-    if (!r.success) return;
-
-    // 책 데이터 클라우드 우선 로드
-    const cloudBooks = await LifeOSSync.load('library');
-    if (cloudBooks && cloudBooks.data) {
-      const local = loadBooks();
-      const cloud = cloudBooks.data.books || [];
-      const useCloud = cloud.length > 0 || local.length === 0;
-      if (useCloud) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({ books: cloud }));
-        libState.books = cloud;
-        renderAll();
-      }
-    }
-
-    // 멤버 데이터
-    const cloudMembers = await LifeOSSync.load('library-members');
-    if (cloudMembers && cloudMembers.data) {
-      const cloud = cloudMembers.data;
-      if (Array.isArray(cloud) && cloud.length > 0) {
-        localStorage.setItem(MEMBERS_KEY, JSON.stringify(cloud));
-        libState.members = cloud;
-        renderMembersList();
-      }
-    }
-
-    // 챌린지 데이터
-    const cloudChallenge = await LifeOSSync.load('library-challenge');
-    if (cloudChallenge && cloudChallenge.data) {
-      const cloud = cloudChallenge.data;
-      localStorage.setItem(CHALLENGE_KEY, JSON.stringify(cloud));
-      libState.challenge = cloud;
-      renderChallenge();
-    }
-
-    // 문장 데이터
-    const cloudQuotes = await LifeOSSync.load('library-quotes');
-    if (cloudQuotes && cloudQuotes.data) {
-      const cloud = cloudQuotes.data;
-      if (Array.isArray(cloud)) {
-        localStorage.setItem(QUOTES_KEY, JSON.stringify(cloud));
-        libState.quotes = cloud;
-      }
-    }
-
-    // 실시간 변경 감지
-    LifeOSSync.onChange('library', (data) => {
-      if (data && data.books) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({ books: data.books }));
-        libState.books = data.books;
-        renderAll();
-      }
-    });
-    LifeOSSync.onChange('library-members', (data) => {
-      if (Array.isArray(data)) {
-        localStorage.setItem(MEMBERS_KEY, JSON.stringify(data));
-        libState.members = data;
-        renderMembersList();
-      }
-    });
-    LifeOSSync.onChange('library-challenge', (data) => {
-      if (data) {
-        localStorage.setItem(CHALLENGE_KEY, JSON.stringify(data));
-        libState.challenge = data;
-        renderChallenge();
-      }
-    });
-    LifeOSSync.onChange('library-quotes', (data) => {
-      if (Array.isArray(data)) {
-        localStorage.setItem(QUOTES_KEY, JSON.stringify(data));
-        libState.quotes = data;
-      }
-    });
-
-    console.log('[Library] 동기화 활성');
-  } catch(e) {
-    console.warn('[Library] 동기화 초기화 실패:', e);
-  }
+function setupSync() {
+  if (!window.LifeOSSync || !LifeOSSync.attach) return;
+  LifeOSSync.attach('library', () => { libState.books = loadBooks(); renderAll(); });
+  LifeOSSync.attach('library-members', () => { libState.members = loadMembers(); renderMembersList(); });
+  LifeOSSync.attach('library-challenge', () => { libState.challenge = loadChallenge(); renderChallenge(); });
+  LifeOSSync.attach('library-quotes', () => { libState.quotes = loadQuotes(); });
 }
 
 // ============================

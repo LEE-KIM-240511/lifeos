@@ -326,7 +326,7 @@ header{display:flex;align-items:center;justify-content:space-between;margin-bott
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
-<script src="lifeos-sync.js"></script>
+<script src="lifeos-sync.js?v=26"></script>
 </head>
 <body>
 
@@ -3622,7 +3622,7 @@ function autoMilestone(kidId, key, date, icon, text) {
   const existing = state.milestones.find(m => m.kidId === kidId && m._auto === key);
   if (existing) return;
   state.milestones.push({
-    id: uid(), kidId, date, icon, text, _auto: key
+    id: `auto_${kidId}_${key}`, kidId, date, icon, text, _auto: key
   });
 }
 
@@ -4248,7 +4248,7 @@ function autoFillVaccines(kidId) {
     if (exists) return;
     const date = calcVaccineDate(k.birthDate, item);
     state.vaccinations.push({
-      id: uid(), kidId, vaccineId: item.id,
+      id: `vac_${kidId}_${item.id}`, kidId, vaccineId: item.id,
       name: item.name, scheduledDate: date, completedDate: null,
       hospital: '', memo: item.info,
     });
@@ -5281,17 +5281,15 @@ function renderKidsSyncInfo() {
   const el = document.getElementById('kidsSyncInfo'); if (!el) return;
   const fmtB = (b) => b >= 1048576 ? (b / 1048576).toFixed(2) + 'MB' : Math.round(b / 1024) + 'KB';
   const { bytes, photoBytes, photoN } = kidsDataBytes();
-  const LIMIT = 1048576; // Firestore 문서 한도 1MiB
-  const over = bytes > LIMIT;
-  const pct = Math.round(bytes / LIMIT * 100);
-  let last = null; try { last = JSON.parse(localStorage.getItem('lifeos-kids-lastsync') || 'null'); } catch (_) {}
   const configured = !!(window.LifeOSSync && LifeOSSync.isConfigured());
   const dev = configured ? LifeOSSync.getDeviceLabel() : '-';
-  let lastLine = '아직 이 기기에서 업로드한 적 없음';
-  if (last) {
-    const t = new Date(last.at); const ts = `${t.getMonth()+1}/${t.getDate()} ${String(t.getHours()).padStart(2,'0')}:${String(t.getMinutes()).padStart(2,'0')}`;
-    lastLine = last.ok ? `✅ 마지막 업로드 성공 ${ts}` : `❌ 마지막 업로드 <b style="color:#B91C1C;">실패</b> ${ts}${last.err ? ` (${escapeHtml(String(last.err)).slice(0, 80)})` : ''}`;
+  const st = (configured && LifeOSSync.syncStatus) ? LifeOSSync.syncStatus('kids') : { pending: 0, last: null, maxBytes: 0 };
+  let lastLine = '아직 이 기기에서 동기화한 적 없음';
+  if (st.last) {
+    const t = new Date(st.last.at); const ts = `${t.getMonth()+1}/${t.getDate()} ${String(t.getHours()).padStart(2,'0')}:${String(t.getMinutes()).padStart(2,'0')}`;
+    lastLine = st.last.ok ? `✅ 마지막 동기화 성공 ${ts}` : `❌ 마지막 동기화 <b style="color:#B91C1C;">실패</b> ${ts}${st.last.err ? ` (${escapeHtml(String(st.last.err)).slice(0, 80)})` : ''}`;
   }
+  const pendLine = st.pending ? `<div style="color:#B45309;">아직 안 올라간 내용 ${st.pending}건 · 연결되면 자동으로 올라가요</div>` : '';
   const ps = photoStoreStats();
   let photoLine = `일기 사진(별도 저장): ${ps.n}장 · ${fmtB(ps.bytes)}`;
   if (ps.pending) photoLine += ` · <span style="color:#B45309;">클라우드 업로드 대기 ${ps.pending}장</span>`;
@@ -5299,10 +5297,12 @@ function renderKidsSyncInfo() {
   if (ps.missing) photoLine += ` · <span style="color:#B45309;">다른 기기 사진 받는 중 ${ps.missing}장</span>`;
   el.innerHTML = `
     <div>이 기기: <b>${escapeHtml(dev)}</b>${configured ? '' : ' · <span style="color:#B91C1C;">동기화 설정 안 됨</span>'}</div>
-    <div>기록 데이터: <b style="color:${over ? '#B91C1C' : 'inherit'};">${fmtB(bytes)}</b> / 한도 1MB (${pct}%)${over ? ' · <b style="color:#B91C1C;">한도 초과 → 업로드 실패 중</b>' : ''}</div>
+    <div>기록 데이터: <b>${fmtB(bytes)}</b> · 클라우드에는 여러 칸에 나눠 저장${st.maxBytes ? ` (가장 큰 칸 ${Math.round(st.maxBytes / 10485.76)}%)` : ''}</div>
+    ${pendLine}
     ${photoN ? `<div style="color:#B91C1C;">본문에 아직 남은 사진: ${photoN}장 · ${fmtB(photoBytes)} (저장 공간 부족으로 분리 못 함)</div>` : ''}
     <div>${photoLine}</div>
     <div>${lastLine}</div>
+    ${configured && LifeOSSync.openPanel ? '<button type="button" class="btn small" style="margin-top:8px;" onclick="LifeOSSync.openPanel()">📦 보관함 · 백업 보기</button>' : ''}
   `;
 }
 document.getElementById('kidsBackupInput').addEventListener('change', (e) => {
@@ -5331,14 +5331,14 @@ document.getElementById('kidsBackupInput').addEventListener('change', (e) => {
 });
 renderKidsBackupInfo();
 renderKidsSyncInfo();
-window.addEventListener('kids-sync-result', renderKidsSyncInfo);
+window.addEventListener('lifeos-sync-status', renderKidsSyncInfo);
 
 // ============================
-// ☁️ 가족 실시간 동기화 (Firebase Firestore)
+// ☁️ 가족 실시간 동기화 — 저장할 때 바뀐 것만 올리고, 클라우드 최신본과 합친다 (lifeos-sync.js)
 // ============================
 (function() {
-  const STORAGE_KEY_LOCAL = 'lifeos-kids-v1';
   const MODULE_KEY = 'kids';
+  const openedAt = Date.now();
 
   function safeToast(msg) {
     if (typeof toast === 'function') toast(msg);
@@ -5348,97 +5348,32 @@ window.addEventListener('kids-sync-result', renderKidsSyncInfo);
 
   function reloadAndRender() {
     try {
-      if (typeof load === 'function') load();
-      if (typeof renderAll === 'function') renderAll();
+      load();
+      renderAll();
     } catch(e) { console.warn('reload 실패:', e); }
   }
 
-  // save 함수 래핑 (호출 후 자동 클라우드 업로드)
+  // save 함수 래핑 (저장 후 바뀐 내용만 업로드)
   if (typeof window.save === 'function') {
     const _origSave = window.save;
     window.save = function() {
       const r = _origSave.apply(this, arguments);
-      if (window.LifeOSSync && LifeOSSync.isConfigured()) {
-        const raw = localStorage.getItem(STORAGE_KEY_LOCAL);
-        if (raw) {
-          try {
-            const data = JSON.parse(raw);
-            let bytes = raw.length; try { bytes = new Blob([raw]).size; } catch(_) {}
-            const record = (ok, err) => {
-              try { localStorage.setItem('lifeos-kids-lastsync', JSON.stringify({ at: Date.now(), ok, err: err || null, bytes })); } catch(_) {}
-              try { window.dispatchEvent(new Event('kids-sync-result')); } catch(_) {}
-              if (!ok) safeToast(bytes > 1048576 ? `❌ 동기화 실패 — 데이터가 1MB 한도 초과 (${(bytes/1048576).toFixed(2)}MB)` : '❌ 동기화 실패 — 다른 기기에 안 넘어갔어요');
-            };
-            LifeOSSync.save(MODULE_KEY, data)
-              .then(ok => record(!!ok, ok ? null : (bytes > 1048576 ? '1MB 한도 초과' : '업로드 실패')))
-              .catch(e => { console.warn('sync 실패:', e); record(false, e && e.message); })
-              .finally(() => { if (typeof syncPhotosUp === 'function') syncPhotosUp(); });   // 사진은 개별 문서로 따로 업로드
-          } catch(e) {}
-        }
-      }
+      if (r !== false && window.LifeOSSync && LifeOSSync.commit) LifeOSSync.commit(MODULE_KEY);
+      setTimeout(() => { if (typeof syncPhotosUp === 'function') syncPhotosUp(); }, 1500);   // 사진은 개별 문서로 따로 업로드
       return r;
     };
   }
 
-  // 페이지 로드 시 자동 초기화 + 실시간 구독
-  (async () => {
-    if (!window.LifeOSSync) return;
-    if (!LifeOSSync.isConfigured()) return;
-
-    const r = await LifeOSSync.init();
-    if (!r.success) {
-      console.warn('[Sync] 초기화 실패:', r.reason);
-      return;
-    }
-
-    // 클라우드 최신 데이터 다운로드
-    try {
-      const cloud = await LifeOSSync.load(MODULE_KEY);
-      if (cloud && cloud.data != null) {
-        // 🛡️ 덮어쓰기 금지: 클라우드 데이터를 로컬과 id 기준으로 합친다 (로컬에만 있는 기록 보존)
-        const localRaw = localStorage.getItem(STORAGE_KEY_LOCAL);
-        let local = null; try { local = localRaw ? JSON.parse(localRaw) : null; } catch(_) {}
-        const { data: merged, restored } = window.mergeKidsPayload(local, cloud.data);
-        const mergedStr = JSON.stringify(merged);
-        if (localRaw !== mergedStr) {
-          localStorage.setItem(STORAGE_KEY_LOCAL, mergedStr);
-          reloadAndRender();
-          console.log('[Sync] 클라우드 데이터 합침');
-        }
-        if (restored > 0) {
-          console.warn(`[Sync] 클라우드에 없던 로컬 기록 ${restored}건 보존 → 클라우드에 다시 올림`);
-          safeToast(`🛡️ 기록 ${restored}건 보존됨`);
-          if (typeof window.save === 'function') window.save();
-        }
-      }
-    } catch(e) { console.warn('[Sync] 다운로드 실패:', e); }
-    if (typeof syncPhotosUp === 'function') syncPhotosUp();   // 밀린 사진 업로드
-    if (typeof renderKidsSyncInfo === 'function') renderKidsSyncInfo();
-
-    // 실시간 구독: 다른 기기에서 변경되면 자동 반영
-    const myDevice = LifeOSSync.getDeviceLabel();
-    LifeOSSync.onChange(MODULE_KEY, (cloudData, meta) => {
-      if (cloudData == null) return;
-      if (meta.updatedBy === myDevice) return; // 자기 자신 무시
-
-      // 🛡️ 덮어쓰기 금지: 다른 기기 데이터도 로컬과 합치기만 한다
-      const localRaw = localStorage.getItem(STORAGE_KEY_LOCAL);
-      let local = null; try { local = localRaw ? JSON.parse(localRaw) : null; } catch(_) {}
-      const { data: merged, restored } = window.mergeKidsPayload(local, cloudData);
-      const mergedStr = JSON.stringify(merged);
-      if (localRaw === mergedStr) return; // 변경 없으면 무시
-
-      localStorage.setItem(STORAGE_KEY_LOCAL, mergedStr);
+  if (window.LifeOSSync && LifeOSSync.attach) {
+    LifeOSSync.attach(MODULE_KEY, (meta) => {
       reloadAndRender();
-      safeToast(`🔄 다른 기기에서 업데이트됨 (${meta.updatedBy})`);
-      if (restored > 0) {
-        console.warn(`[Sync] 다른 기기 데이터에 없던 로컬 기록 ${restored}건 보존 → 다시 올림`);
-        if (typeof window.save === 'function') window.save();
+      if (typeof syncPhotosUp === 'function') setTimeout(syncPhotosUp, 1500);
+      if (Date.now() - openedAt > 8000 && meta.updatedBy && meta.updatedBy !== LifeOSSync.getDeviceLabel()) {
+        safeToast(`🔄 다른 기기에서 업데이트됨 (${meta.updatedBy})`);
       }
     });
-
-    console.log('[Sync] kids 모듈 동기화 활성화');
-  })();
+  }
+  setTimeout(() => { if (typeof syncPhotosUp === 'function') syncPhotosUp(); }, 4000);   // 밀린 사진 업로드
 })();
 
 </script>
