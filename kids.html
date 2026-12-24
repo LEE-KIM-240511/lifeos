@@ -1251,22 +1251,85 @@ document.addEventListener('DOMContentLoaded', () => {
 
 // ============================
 // 🖼️ 일기 사진 저장소 — 기록 본문(lifeos-kids-v1)과 분리
-//  · 사진 base64는 lifeos-kids-photos-v1 에 {id: dataURL} 로 보관
+//  · 사진 base64는 이 기기의 IndexedDB('lifeos-kids-photos')에 {id: dataURL} 로 보관 (용량이 큼)
+//    예전엔 localStorage 'lifeos-kids-photos-v1' 에 넣었는데 약 5MB 한도라 가득 찼음 → 처음 열 때 자동으로 옮김
 //  · 일기의 photos 배열에는 'fs:<id>' 참조만 남김 → 기록 본문이 작아져 동기화 1MB 한도에 안 걸림
 //  · id는 사진 내용으로 결정(해시) → 어느 기기에서 만들어도 같은 사진 = 같은 id (중복 없음)
 //  · 다른 기기 사진은 Firestore families/{fid}/kidsPhotos/{id} 에서 받아와 저장소에 채움
 // ============================
 const PHOTO_STORE_KEY = 'lifeos-kids-photos-v1';
 const PHOTO_UP_KEY = 'lifeos-kids-photos-uploaded';
-let photoStore = null;
+let photoStore = null;                 // 메모리 사본 {id: dataURL}
+let photoDb = null;                    // IndexedDB (못 쓰는 기기면 null → 예전 방식으로 저장)
+const photoPersisted = new Set();      // 이 기기에 확실히 저장된 사진 id
 function loadPhotoStore() {
   if (photoStore) return photoStore;
   try { photoStore = JSON.parse(localStorage.getItem(PHOTO_STORE_KEY) || '{}') || {}; } catch (_) { photoStore = {}; }
   return photoStore;
 }
-function savePhotoStore() {
-  try { localStorage.setItem(PHOTO_STORE_KEY, JSON.stringify(loadPhotoStore())); return true; }
-  catch (e) { console.warn('[kids] 사진 저장소 저장 실패', e); return false; }
+function idbRun(mode, fn) {            // 트랜잭션이 끝까지 성공해야 resolve
+  return new Promise((ok, no) => {
+    let out;
+    try {
+      const tx = photoDb.transaction('photos', mode);
+      tx.oncomplete = () => ok(out); tx.onerror = () => no(tx.error); tx.onabort = () => no(tx.error || new Error('abort'));
+      out = fn(tx.objectStore('photos'));
+    } catch (e) { no(e); }
+  });
+}
+async function idbPutMany(pairs) {
+  if (!photoDb || !pairs.length) return !!photoDb;
+  try { await idbRun('readwrite', (st) => { pairs.forEach(([id, data]) => st.put(data, id)); }); return true; }
+  catch (e) { console.warn('[kids] 사진 저장 실패', e); return false; }
+}
+async function initPhotoDb() {
+  const mem = loadPhotoStore();        // 옛 저장소(localStorage)에 있던 사진
+  try {
+    if (typeof indexedDB === 'undefined') return;
+    photoDb = await new Promise((ok, no) => {
+      const r = indexedDB.open('lifeos-kids-photos', 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore('photos'); };
+      r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); r.onblocked = () => no(new Error('blocked'));
+    });
+    // 이미 옮겨둔 사진을 메모리로
+    const got = await idbRun('readonly', (st) => {
+      const res = { keys: null, vals: null };
+      st.getAllKeys().onsuccess = (e) => { res.keys = e.target.result; };
+      st.getAll().onsuccess = (e) => { res.vals = e.target.result; };
+      return res;
+    });
+    got.keys.forEach((id, i) => { photoPersisted.add(id); if (!mem[id]) mem[id] = got.vals[i]; });
+    // 옛 저장소에만 있는 사진을 옮기고, 전부 들어간 걸 확인한 뒤에만 옛 저장소를 비운다
+    let legacy = null; try { legacy = JSON.parse(localStorage.getItem(PHOTO_STORE_KEY) || 'null'); } catch (_) {}
+    if (legacy && typeof legacy === 'object') {
+      const todo = Object.keys(legacy).filter(id => !photoPersisted.has(id) && typeof legacy[id] === 'string');
+      if (await idbPutMany(todo.map(id => [id, legacy[id]]))) {
+        const keys = new Set(await idbRun('readonly', (st) => { const res = { k: [] }; st.getAllKeys().onsuccess = (e) => { res.k = e.target.result; }; return res; }).then(r => r.k));
+        if (todo.every(id => keys.has(id))) {
+          todo.forEach(id => photoPersisted.add(id));
+          localStorage.removeItem(PHOTO_STORE_KEY);
+          console.log(`[kids] 사진 ${Object.keys(legacy).length}장을 큰 저장소로 옮겼어요`);
+        }
+      }
+    }
+  } catch (e) { console.warn('[kids] 사진 저장소(IndexedDB)를 쓸 수 없어 예전 방식으로 저장합니다', e); photoDb = null; }
+}
+const photoReady = initPhotoDb().then(() => {
+  try { if (state.currentSection === 'diary' && typeof renderDiary === 'function') renderDiary(); } catch (_) {}
+  try { if (typeof renderKidsSyncInfo === 'function') renderKidsSyncInfo(); } catch (_) {}
+  movePhotosOut();
+});
+// 사진 한 장을 이 기기에 저장. 저장이 확인되면 true
+async function photoPut(id, data) {
+  loadPhotoStore()[id] = data;
+  await photoReady;
+  if (photoPersisted.has(id)) return true;
+  if (photoDb && await idbPutMany([[id, data]])) { photoPersisted.add(id); return true; }
+  if (photoDb) return false;
+  try {                                // IndexedDB를 못 쓰는 기기: 예전 방식
+    const legacy = JSON.parse(localStorage.getItem(PHOTO_STORE_KEY) || '{}') || {}; legacy[id] = data;
+    localStorage.setItem(PHOTO_STORE_KEY, JSON.stringify(legacy)); photoPersisted.add(id); return true;
+  } catch (e) { console.warn('[kids] 사진 저장 실패', e); return false; }
 }
 function photoIdOf(dataUrl) {
   let h1 = 0x811c9dc5, h2 = 0x01000193;
@@ -1289,29 +1352,26 @@ function photoSrc(p) {
   requestPhotoFetch(p.slice(3));
   return null;
 }
-// 인라인 base64 → 저장소로 이동하고 참조로 교체. 저장소 기록이 성공했을 때만 교체(실패하면 원본 유지 → 유실 없음)
-function migrateEntryPhotos() {
-  const st = loadPhotoStore();
-  const added = [];
-  const plan = [];
-  (state.entries || []).forEach(e => {
-    if (!Array.isArray(e.photos)) return;
-    e.photos.forEach((p, i) => {
-      if (!isPhotoData(p)) return;
-      const id = photoIdOf(p);
-      if (!st[id]) { st[id] = p; added.push(id); }
-      plan.push({ e, i, id });
+// 일기 본문에 남아 있는 사진(base64) → 사진 저장소로 옮기고 참조로 교체. 저장이 확인된 사진만 바꾼다(실패하면 원본 유지 → 유실 없음)
+let photoMoving = false;
+async function movePhotosOut() {
+  if (photoMoving) return; photoMoving = true;
+  try {
+    const found = new Map();
+    (state.entries || []).forEach(e => (Array.isArray(e.photos) ? e.photos : []).forEach(p => { if (isPhotoData(p)) found.set(photoIdOf(p), p); }));
+    if (!found.size) return;
+    const done = new Set();
+    for (const [id, p] of found) if (await photoPut(id, p)) done.add(id);
+    if (!done.size) return;
+    let changed = false;               // 기다리는 동안 기록이 새로 읽혔을 수 있으니 지금 상태에서 다시 찾아 바꾼다
+    (state.entries || []).forEach(e => {
+      if (!Array.isArray(e.photos)) return;
+      const next = e.photos.map(p => (isPhotoData(p) && done.has(photoIdOf(p))) ? 'fs:' + photoIdOf(p) : p).filter((p, i, a) => a.indexOf(p) === i);
+      if (next.length !== e.photos.length || next.some((p, i) => p !== e.photos[i])) { e.photos = next; changed = true; }
     });
-  });
-  if (!plan.length) return false;
-  if (added.length && !savePhotoStore()) {
-    added.forEach(id => { delete st[id]; });   // 저장소에 못 넣었으면 원본 그대로 둔다
-    return false;
-  }
-  plan.forEach(({ e, i, id }) => { e.photos[i] = 'fs:' + id; });
-  // 같은 사진 두 번 붙은 경우 정리
-  (state.entries || []).forEach(e => { if (Array.isArray(e.photos)) e.photos = e.photos.filter((p, i, a) => a.indexOf(p) === i); });
-  return true;
+    if (changed) { save(); if (state.currentSection === 'diary' && typeof renderDiary === 'function') renderDiary(); }
+  } catch (e) { console.warn('[kids] 사진 옮기기 실패', e); }
+  finally { photoMoving = false; }
 }
 function photoUploadedMap() { try { return JSON.parse(localStorage.getItem(PHOTO_UP_KEY) || '{}') || {}; } catch (_) { return {}; } }
 function markPhotoUploaded(id) { const up = photoUploadedMap(); up[id] = true; try { localStorage.setItem(PHOTO_UP_KEY, JSON.stringify(up)); } catch (_) {} }
@@ -1322,6 +1382,7 @@ async function syncPhotosUp() {
   if (!window.LifeOSSync || !LifeOSSync.isConfigured() || typeof LifeOSSync.saveDoc !== 'function') return;
   photoSyncBusy = true;
   try {
+    await photoReady;
     const st = loadPhotoStore(); const up = photoUploadedMap();
     const refs = new Set();
     (state.entries || []).forEach(e => (e.photos || []).forEach(p => { if (isPhotoRef(p)) refs.add(p.slice(3)); }));
@@ -1343,7 +1404,7 @@ function requestPhotoFetch(id) {
   photoFetching.add(id);
   LifeOSSync.loadDoc('kidsPhotos', id).then(d => {
     if (d && d.data) {
-      loadPhotoStore()[id] = d.data; savePhotoStore(); markPhotoUploaded(id);
+      photoPut(id, d.data); markPhotoUploaded(id);
       if (state.currentSection === 'diary' && typeof renderDiary === 'function') renderDiary();
     } else photoFetchFailedAt[id] = Date.now();
   }).catch(() => { photoFetchFailedAt[id] = Date.now(); }).finally(() => photoFetching.delete(id));
@@ -1359,7 +1420,6 @@ function photoStoreStats() {
 
 function save() {
   try {
-    migrateEntryPhotos();   // 사진 base64는 별도 저장소로 (본문을 작게 유지)
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       kids: state.kids, entries: state.entries, growth: state.growth, milestones: state.milestones,
       feedings: state.feedings, pumpings: state.pumpings, sleeps: state.sleeps, temperatures: state.temperatures,
@@ -1403,7 +1463,7 @@ function load() {
     if (p.checklist) state.checklist = p.checklist;
   } catch(e){}
   // 마이그레이션: 옛 형식(일기 안 base64 사진) → 사진 저장소로 분리. 바뀐 게 있으면 곧바로 다시 저장
-  try { if (migrateEntryPhotos()) setTimeout(() => { try { save(); } catch (_) {} }, 0); } catch (e) { console.warn('[kids] 사진 마이그레이션 실패', e); }
+  setTimeout(() => { movePhotosOut(); }, 0);
   // 마이그레이션: 분류 데이터가 비어있으면 기본값으로 시드
   if (!state.shoppingCategories || state.shoppingCategories.length === 0) {
     state.shoppingCategories = defaultShoppingCategories();
@@ -1588,7 +1648,9 @@ document.getElementById('btnAddEntry').addEventListener('click', () => {
   showModal('modalEntry');
 });
 
-document.getElementById('btnSaveEntry').addEventListener('click', () => {
+let entrySaving = false;
+document.getElementById('btnSaveEntry').addEventListener('click', async () => {
+  if (entrySaving) return;
   const date = document.getElementById('entryDate').value;
   const title = document.getElementById('entryTitle').value.trim();
   const text = document.getElementById('entryText').value.trim();
@@ -1596,7 +1658,15 @@ document.getElementById('btnSaveEntry').addEventListener('click', () => {
   const tags = tagsStr ? tagsStr.split(',').map(s => s.trim().replace(/^#/,'')).filter(Boolean) : [];
   if (!date) return toast('날짜를 선택해주세요');
   if (!text && state.pendingEntryPhotos.length === 0) return toast('내용 또는 사진을 입력해주세요');
-  const photos = [...state.pendingEntryPhotos];
+  // 새 사진은 먼저 사진 저장소에 넣고, 저장이 확인되면 일기에는 참조만 남긴다
+  const photos = [];
+  entrySaving = true;
+  try {
+    for (const p of [...state.pendingEntryPhotos]) {
+      const ref = (isPhotoData(p) && await photoPut(photoIdOf(p), p)) ? 'fs:' + photoIdOf(p) : p;
+      if (!photos.includes(ref)) photos.push(ref);
+    }
+  } finally { entrySaving = false; }
   if (state.editingEntryId) {
     const e = state.entries.find(x => x.id === state.editingEntryId);
     if (!e) return;
@@ -3744,11 +3814,12 @@ const VACCINE_INFO = {
   pcv: { title:'폐렴구균 (PCV)', free:'국가 무료', when:'2 · 4 · 6개월 + 12~15개월 (4회)',
     what:'폐렴구균이 일으키는 뇌수막염·패혈증·폐렴·중이염을 막아요.',
     types:[
+      { name:'20가 (프리베나20)', note:'2025년 10월부터 국가 무료. 20가지 혈청형으로 가장 많이 막음' },
+      { name:'15가 (박스뉴반스)', note:'13가에 2가지 혈청형을 더 막음' },
       { name:'13가 (프리베나13)', note:'가장 오래·널리 써온 백신. 13가지 혈청형 예방' },
-      { name:'15가 (박스뉴밴스)', note:'13가에 2가지 혈청형을 더 막음. 최근 선택이 늘어남' },
       { name:'10가 (신플로릭스)', note:'막는 혈청형 수는 적지만 일부 중이염 예방 효과를 내세움' },
     ],
-    pick:'"가"는 막는 균 종류의 수예요. 요즘은 13가·15가를 많이 맞혀요. 4회 모두 같은 제품으로 맞는 게 원칙이에요.',
+    pick:'"가"는 막는 균 종류의 수예요. 새로 시작하면 20가나 15가를 많이 맞혀요. 4회 모두 같은 제품으로 맞는 게 원칙이고, 중간에 바꿔야 하면 병원과 상의하세요.',
     fever:'often', feverText:'접종열이 가끔~흔하게 있어요. 1~2일 미열, 보챔, 접종 부위 붓기·통증이 생길 수 있어요.',
     tips:['혼합백신과 같은 날 맞으면 열 가능성이 조금 올라감'] },
   rota: { title:'로타바이러스 (먹는 백신)', free:'국가 무료 (2024년부터)', when:'로타릭스 2 · 4개월 (2회) / 로타텍 2 · 4 · 6개월 (3회)',
@@ -3820,13 +3891,51 @@ function vaccGroupOf(v) {
   if (/검진/.test(n)) return 'checkup';
   return null;
 }
-function vaccInfoHtml(key) {
+// ===== 맞은 백신 종류 — 접종 기록의 product 칸에 "종류 비교" 목록의 이름 그대로 저장 =====
+const vaccDoseNo = (v) => { const m = /(\d+)$/.exec(String((v && v.vaccineId) || '')); return m ? +m[1] : 0; };
+// 같은 백신에서 다른 차수에 기록해 둔 종류 (다음 차수 안내용)
+function vaccSeriesType(v) {
+  const g = vaccGroupOf(v); if (!g) return '';
+  const when = (x) => String(x.completedDate || x.scheduledDate || '');
+  const list = state.vaccinations.filter(x => x.kidId === v.kidId && x.id !== v.id && x.product && vaccGroupOf(x) === g)
+    .sort((a, b) => when(b).localeCompare(when(a)));
+  return list.length ? list[0].product : '';
+}
+window.setVaccType = (id, idx) => {
+  const v = state.vaccinations.find(x => x.id === id); if (!v) return;
+  const g = vaccGroupOf(v), t = g && VACCINE_INFO[g] && VACCINE_INFO[g].types[idx]; if (!t) return;
+  const prev = v.product || null, next = prev === t.name ? null : t.name;      // 다시 누르면 선택 해제
+  v.product = next;
+  // 한 번에 같이 맞는 같은 차수 항목(예: DTaP·폴리오·Hib 1차)에도 같이 표시. 따로 골라둔 항목은 건드리지 않음
+  const n = vaccDoseNo(v); let also = 0;
+  if (n) state.vaccinations.forEach(x => {
+    if (x === v || x.kidId !== v.kidId || vaccGroupOf(x) !== g || vaccDoseNo(x) !== n) return;
+    if ((x.product || null) === prev) { x.product = next; also++; }
+  });
+  if (save() === false) return;
+  renderVaccine();
+  toast(next ? `${next} 로 기록했어요${also ? ` · 같은 차수 ${also}건에도 표시` : ''}` : '종류 선택을 지웠어요');
+};
+function vaccTypesHtml(x, v) {
+  if (!x.types.length) return '';
+  const pickable = v && x.types.length > 1;
+  if (!pickable) return `<div style="margin-top:6px;font-weight:700;color:var(--text);">💉 종류 비교</div><ul style="margin:2px 0 0;padding-left:18px;">${x.types.map(t => `<li><b>${escapeHtml(t.name)}</b> — ${escapeHtml(t.note)}</li>`).join('')}</ul>`;
+  const last = v.product ? '' : vaccSeriesType(v);
+  return `<div style="margin-top:6px;font-weight:700;color:var(--text);">💉 종류 비교 <span style="font-weight:400;color:var(--text-tertiary);">· 맞은 종류를 누르면 기록돼요</span></div>
+    <div style="display:grid;gap:5px;margin-top:4px;">${x.types.map((t, i) => {
+      const on = v.product === t.name, was = !on && last === t.name;
+      return `<button type="button" onclick="setVaccType('${v.id}',${i})" style="text-align:left;font-family:inherit;font-size:12px;line-height:1.5;cursor:pointer;border-radius:9px;padding:7px 10px;border:1.5px solid ${on ? '#0F766E' : (was ? '#99F6E4' : 'var(--border)')};background:${on ? '#CCFBF1' : '#fff'};color:var(--text-secondary);">
+        <b style="color:${on ? '#115E59' : 'var(--text)'};">${on ? '✅ ' : '○ '}${escapeHtml(t.name)}</b>${on ? ' <span style="color:#115E59;font-weight:700;">맞은 종류</span>' : (was ? ' <span style="color:#0F766E;font-weight:700;">지난번에 맞은 종류</span>' : '')}<br>${escapeHtml(t.note)}
+      </button>`;
+    }).join('')}</div>`;
+}
+function vaccInfoHtml(key, v) {
   const x = VACCINE_INFO[key]; if (!x) return '';
   const b = VACC_FEVER_BADGE[x.fever];
   return `<div style="font-size:12px;line-height:1.6;color:var(--text-secondary);">
     <div style="color:var(--text);">${escapeHtml(x.what)}</div>
     <div style="margin-top:4px;">📅 ${escapeHtml(x.when)} · 💳 ${escapeHtml(x.free)}</div>
-    ${x.types.length ? `<div style="margin-top:6px;font-weight:700;color:var(--text);">💉 종류 비교</div><ul style="margin:2px 0 0;padding-left:18px;">${x.types.map(t => `<li><b>${escapeHtml(t.name)}</b> — ${escapeHtml(t.note)}</li>`).join('')}</ul>` : ''}
+    ${vaccTypesHtml(x, v)}
     ${x.pick ? `<div style="margin-top:4px;background:#F8FAFC;border-radius:8px;padding:6px 8px;">👉 ${escapeHtml(x.pick)}</div>` : ''}
     ${x.feverText ? `<div style="margin-top:6px;">${b ? `<span style="font-size:11px;font-weight:700;color:${b.c};background:${b.bg};padding:1px 7px;border-radius:999px;">${b.t}</span> ` : ''}${escapeHtml(x.feverText)}</div>` : ''}
     ${x.tips && x.tips.length ? `<ul style="margin:4px 0 0;padding-left:18px;">${x.tips.map(t => `<li>${escapeHtml(t)}</li>`).join('')}</ul>` : ''}
@@ -4354,6 +4463,13 @@ function renderVaccine() {
           const fb = gi ? VACC_FEVER_BADGE[gi.fever] : null;
           const sched = KR_VACCINE_SCHEDULE.find(s => s.id === v.vaccineId);
           const openInfo = vaccInfoOpen.has(v.id);
+          const canPick = gi && gi.types.length > 1;
+          const lastType = canPick && !v.product ? vaccSeriesType(v) : '';
+          const typeHtml = !canPick ? '' : (v.product
+            ? `<div style="margin-top:4px;"><span onclick="toggleVaccInfo('${v.id}')" style="cursor:pointer;font-size:11.5px;font-weight:700;color:#115E59;background:#CCFBF1;padding:2px 9px;border-radius:999px;">💉 ${escapeHtml(v.product)}</span></div>`
+            : (lastType
+              ? `<div onclick="toggleVaccInfo('${v.id}')" style="cursor:pointer;margin-top:4px;font-size:11.5px;color:#0F766E;">👉 지난번 <b>${escapeHtml(lastType)}</b> · 이번에도 같은 걸로</div>`
+              : (isComplete ? `<div onclick="toggleVaccInfo('${v.id}')" style="cursor:pointer;margin-top:4px;font-size:11.5px;color:var(--text-tertiary);text-decoration:underline;">맞은 종류 고르기</div>` : '')));
           return `
             <div style="padding:12px 14px;background:${bgColor};border:1px solid ${borderColor};border-radius:10px;margin-bottom:6px;">
              <div style="display:flex;align-items:center;gap:12px;">
@@ -4370,6 +4486,7 @@ function renderVaccine() {
                   ${fb ? `<span style="font-weight:700;color:${fb.c};background:${fb.bg};padding:1px 7px;border-radius:999px;">${fb.t}</span>` : ''}
                   ${sched && sched.info ? `<span style="color:var(--text-tertiary);">${escapeHtml(sched.info)}</span>` : ''}
                 </div>` : ''}
+                ${typeHtml}
               </div>
               <div style="display:flex;gap:4px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;">
                 ${gi ? `<button class="btn small" onclick="toggleVaccInfo('${v.id}')" title="백신 설명">${openInfo ? '▲' : 'ℹ️'}</button>` : ''}
@@ -4377,7 +4494,7 @@ function renderVaccine() {
                 <button class="btn small" onclick="editVaccine('${v.id}')">수정</button>
               </div>
              </div>
-             ${openInfo && gi ? `<div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);"><div style="font-size:12.5px;font-weight:700;margin-bottom:4px;">${escapeHtml(gi.title)}</div>${vaccInfoHtml(gk)}</div>` : ''}
+             ${openInfo && gi ? `<div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);"><div style="font-size:12.5px;font-weight:700;margin-bottom:4px;">${escapeHtml(gi.title)}</div>${vaccInfoHtml(gk, v)}</div>` : ''}
             </div>
           `;
         }).join('')}
@@ -5217,7 +5334,7 @@ window.mergeKidsPayload = function(base, incoming) {
         const add = [];
         lp.forEach(p => {
           const k = normPhotoKey(p);
-          if (have.has(k)) { if (isPhotoData(p)) { try { const st = loadPhotoStore(); if (!st[k.slice(3)]) st[k.slice(3)] = p; } catch (_) {} } return; }
+          if (have.has(k)) { if (isPhotoData(p)) { try { photoPut(k.slice(3), p); } catch (_) {} } return; }
           have.add(k); add.push(p);
         });
         if (add.length) { result[i] = { ...x, photos: [...ip, ...add] }; restored += add.length; }
@@ -5244,8 +5361,9 @@ window.mergeKidsPayload = function(base, incoming) {
 };
 
 // 📥 백업 파일 저장 / 📤 복원(합치기)
-window.exportKidsBackup = function() {
+window.exportKidsBackup = async function() {
   try {
+    await photoReady;   // 사진 저장소를 다 읽은 뒤에
     save(); // localStorage를 최신으로
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return toast('저장된 기록이 없어요');
@@ -5309,16 +5427,15 @@ document.getElementById('kidsBackupInput').addEventListener('change', (e) => {
   const file = e.target.files && e.target.files[0]; e.target.value = '';
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = (ev) => {
+  reader.onload = async (ev) => {
     try {
       const imported = JSON.parse(ev.target.result);
       if (!imported || typeof imported !== 'object') throw new Error('형식 아님');
       let local = null; try { local = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch(_) {}
       // 백업 속 사진 저장소 → 로컬 저장소에 합치기 (본문엔 안 섞이게 분리)
       if (imported && imported.photoStore && typeof imported.photoStore === 'object') {
-        const st = loadPhotoStore(); let n = 0;
-        Object.entries(imported.photoStore).forEach(([id, d]) => { if (typeof d === 'string' && d.startsWith('data:') && !st[id]) { st[id] = d; n++; } });
-        if (n) savePhotoStore();
+        await photoReady; const st = loadPhotoStore();
+        await Promise.all(Object.entries(imported.photoStore).filter(([id, d]) => typeof d === 'string' && d.startsWith('data:') && !st[id]).map(([id, d]) => photoPut(id, d)));
         delete imported.photoStore;
       }
       const { data, restored } = window.mergeKidsPayload(local, imported);
